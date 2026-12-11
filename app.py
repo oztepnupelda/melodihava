@@ -246,10 +246,13 @@ if q:
 
 # ---------- Veri setini görme + dinleme ----------
 st.header("📚 Veri seti")
-df, _ = veri_oku()
-st.dataframe(df, use_container_width=True)
-if len(df):
-    i = st.selectbox("Dinlemek için şarkı seç", df.index,
-                     format_func=lambda i: f"{df.sanatci[i]} - {df.sarki[i]}  ({df.hava[i]})")
-    t = requests.get(f"https://api.deezer.com/track/{df.deezer_id[i]}", timeout=15).json()
-    st.audio(t["preview"])
+def veri_oku():
+    r = requests.get(API, headers=H, timeout=15)
+    if r.status_code == 404:
+        return pd.DataFrame(columns=COLS), None
+    if r.status_code != 200:
+        st.error(f"GitHub hatası {r.status_code}: {r.json().get('message')}")
+        st.stop()
+    j = r.json()
+    csv = base64.b64decode(j["content"]).decode("utf-8")
+    return pd.read_csv(io.StringIO(csv)), j["sha"]
