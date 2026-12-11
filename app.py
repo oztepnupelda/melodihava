@@ -1,8 +1,6 @@
 import base64
 import io
-import json
 import os
-import pickle
 import tempfile
 
 import numpy as np
@@ -12,7 +10,7 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
-from model_egit import FEATURES, egit_ve_kaydet
+from model_egit import FEATURES
 
 st.set_page_config(page_title='MelodiHava AI', page_icon='🎵', layout='wide')
 
@@ -46,6 +44,8 @@ DUYGU_IKON = {
 }
 
 EKLENEN_DOSYA = 'eklenen_sarkilar.csv'
+# Senin eklediğin şarkılar eğitimde bu kadar "kat" ağırlıkla sayılır
+EKLENEN_AGIRLIK = 20
 
 
 # ---------------------------------------------------------------------------
@@ -107,6 +107,7 @@ def _gh():
     headers = {
         'Authorization': f"Bearer {st.secrets['GITHUB_TOKEN']}",
         'Accept': 'application/vnd.github+json',
+        'Cache-Control': 'no-cache',
     }
     return api, headers
 
@@ -146,17 +147,40 @@ def veri_setine_ekle(satir):
 # ---------------------------------------------------------------------------
 # Model ve veri
 # ---------------------------------------------------------------------------
-@st.cache_resource
-def yukle_modeller():
-    if not (os.path.exists('hava_modeli_v2.pkl') and os.path.exists('duygu_modeli_v2.pkl')):
-        egit_ve_kaydet('sarki_veri_seti.csv')
-    with open('hava_modeli_v2.pkl', 'rb') as f:
-        hava_model = pickle.load(f)
-    with open('duygu_modeli_v2.pkl', 'rb') as f:
-        duygu_model = pickle.load(f)
-    with open('model_metrikleri_v2.json', 'r', encoding='utf-8') as f:
-        metrikler = json.load(f)
-    return hava_model, duygu_model, metrikler
+@st.cache_resource(show_spinner="Model eğitiliyor (eklenen şarkılar dahil)...")
+def yukle_modeller(_df, satir_sayisi):
+    """Temel veri + eklenen şarkılarla Random Forest eğitir.
+    satir_sayisi: veri değişince (şarkı eklenince) modelin yeniden eğitilmesi için anahtar."""
+    from sklearn.ensemble import RandomForestClassifier
+    from sklearn.model_selection import train_test_split
+
+    veri = _df.dropna(subset=FEATURES + ['hava_durumu', 'duygu']).reset_index(drop=True)
+    X = veri[FEATURES]
+    if 'tur' in veri.columns:
+        agirlik = np.where(veri['tur'] == 'Eklenen', float(EKLENEN_AGIRLIK), 1.0)
+    else:
+        agirlik = np.ones(len(veri))
+
+    modeller, metrikler = {}, {}
+    for hedef in ['hava_durumu', 'duygu']:
+        y = veri[hedef]
+        idx = np.arange(len(veri))
+        try:
+            tr, te = train_test_split(idx, test_size=0.2, random_state=42, stratify=y)
+        except ValueError:
+            tr, te = train_test_split(idx, test_size=0.2, random_state=42)
+
+        # Doğruluk ölçümü için ayrı bir model
+        olcum = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1)
+        olcum.fit(X.iloc[tr], y.iloc[tr], sample_weight=agirlik[tr])
+        metrikler[hedef] = {'accuracy': round(float(olcum.score(X.iloc[te], y.iloc[te])) * 100, 1)}
+
+        # Asıl kullanılan model: tüm veriyle eğitilir
+        model = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1)
+        model.fit(X, y, sample_weight=agirlik)
+        modeller[hedef] = model
+
+    return modeller['hava_durumu'], modeller['duygu'], metrikler
 
 
 @st.cache_data(ttl=300)
@@ -261,7 +285,7 @@ def ses_baytindan_ozellik(ses_bayt, uzanti):
 
 # --- Ana Uygulama ---
 df = yukle_veri()
-hava_model, duygu_model, metrikler = yukle_modeller()
+hava_model, duygu_model, metrikler = yukle_modeller(df, len(df))
 
 st.title("🎵 MelodiHava — Şarkının Hava Durumu & Duygu Tahmincisi")
 st.caption(f"İçerisinde {len(df)} hazır şarkı yüklüdür (Russell 2D Duygu Modeli + Random Forest).")
@@ -293,10 +317,21 @@ with tab1:
         # Seçilen şarkıyı dinle
         onizleme_cal(secilen_satir['sanatci'], secilen_satir['sarki_adi'])
 
+        # Veri setinde kayıtlı (senin ya da veri setinin) etiket
+        st.success(
+            f"📌 Veri setindeki etiket: "
+            f"{HAVA_IKON.get(secilen_satir['hava_durumu'], '')} {secilen_satir['hava_durumu']}  ·  "
+            f"{DUYGU_IKON.get(secilen_satir['duygu'], '')} {secilen_satir['duygu']}"
+        )
+        st.caption("Aşağıdaki sonuç ise modelin kendi tahminidir.")
+
         tahmin_goster(pd.DataFrame([secilen_satir[FEATURES]]), hava_model, duygu_model, f"{secilen_satir['sanatci']} - {secilen_satir['sarki_adi']}")
 
 with tab_net:
     st.info("Şarkı adını yaz; önizlemesini dinle, ses analizinden hava tahminini gör. İstersen sen doğru etiketi seçip veri setine ekleyebilirsin.")
+    if 'ekle_mesaj' in st.session_state:
+        st.success(st.session_state.pop('ekle_mesaj'))
+
     sorgu = st.text_input("Şarkı adı (sanatçı + şarkı, örn: Tarkan Dudu):", key="net_sorgu")
 
     if sorgu.strip():
@@ -316,6 +351,16 @@ with tab_net:
                 st.error("Önizleme indirilemedi, başka bir sonuç seç ya da tekrar dene.")
             else:
                 st.audio(ses, format='audio/mp3')
+
+                if 'deezer_id' in df.columns:
+                    kayitli = df[df['deezer_id'] == sec['id']]
+                    if len(kayitli):
+                        k = kayitli.iloc[0]
+                        st.success(
+                            f"📌 Bu şarkıyı daha önce eklemişsin: "
+                            f"{HAVA_IKON.get(k['hava_durumu'], '')} {k['hava_durumu']}  ·  "
+                            f"{DUYGU_IKON.get(k['duygu'], '')} {k['duygu']}"
+                        )
 
                 if st.button("🔮 Havasını tahmin et", key="net_tahmin"):
                     with st.spinner("Ses özellikleri analiz ediliyor..."):
@@ -373,7 +418,11 @@ with tab_net:
                         }
                         try:
                             if veri_setine_ekle(satir):
-                                st.success("Şarkı veri setine eklendi! 🎉")
+                                st.session_state['ekle_mesaj'] = (
+                                    f"✅ '{satir['sanatci']} - {satir['sarki_adi']}' veri setine eklendi "
+                                    f"ve model bu şarkıyla yeniden eğitildi. 🎉"
+                                )
+                                st.rerun()
                             else:
                                 st.warning("Bu şarkı zaten eklenmiş.")
                         except Exception as e:
@@ -398,6 +447,8 @@ with tab2:
                     os.remove(tmp_yolu)
 
 with tab3:
+    eklenen_sayi = int((df['tur'] == 'Eklenen').sum()) if 'tur' in df.columns else 0
+    st.caption(f"Senin eklediğin şarkı sayısı: {eklenen_sayi} (eğitimde her biri {EKLENEN_AGIRLIK} kat ağırlıkla sayılır).")
     m1, m2, m3 = st.columns(3)
     m1.metric("Toplam Şarkı", f"{len(df)}")
     m2.metric("Hava Durumu Modeli Doğruluğu", f"%{metrikler['hava_durumu']['accuracy']}")
