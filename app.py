@@ -195,3 +195,61 @@ with tab3:
     )
     st.plotly_chart(fig_scatter, use_container_width=True)
     st.dataframe(df.head(100), use_container_width=True)
+
+import base64, io, requests, pandas as pd, streamlit as st
+
+REPO = st.secrets["DATA_REPO"]
+API = f"https://api.github.com/repos/{REPO}/contents/sarkilar.csv"
+H = {"Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}",
+     "Accept": "application/vnd.github+json"}
+HAVA = ["☀️ Güneşli", "🌧️ Yağmurlu", "⛈️ Fırtınalı", "❄️ Karlı", "🌫️ Sisli"]
+COLS = ["sanatci", "sarki", "deezer_id", "hava"]
+
+def veri_oku():
+    r = requests.get(API, headers=H, timeout=15)
+    if r.status_code == 404:
+        return pd.DataFrame(columns=COLS), None
+    r.raise_for_status()
+    j = r.json()
+    csv = base64.b64decode(j["content"]).decode("utf-8")
+    return pd.read_csv(io.StringIO(csv)), j["sha"]
+
+def veri_yaz(df, sha):
+    body = {"message": "şarkı eklendi",
+            "content": base64.b64encode(df.to_csv(index=False).encode()).decode()}
+    if sha:
+        body["sha"] = sha
+    requests.put(API, headers=H, json=body, timeout=15).raise_for_status()
+
+# ---------- Şarkı ekleme + dinleme ----------
+st.header("🎧 Şarkı ekle")
+q = st.text_input("Şarkı ara (sanatçı + şarkı adı)")
+if q:
+    sonuc = requests.get("https://api.deezer.com/search",
+                         params={"q": q, "limit": 5}, timeout=15).json().get("data", [])
+    for s in sonuc:
+        c1, c2 = st.columns([3, 2])
+        with c1:
+            st.write(f"**{s['artist']['name']}** - {s['title']}")
+            st.audio(s["preview"])          # 30 sn dinleme
+        with c2:
+            hava = st.selectbox("Bu şarkı hangi hava?", HAVA, key=f"h{s['id']}")
+            if st.button("Veri setine ekle", key=f"b{s['id']}"):
+                df, sha = veri_oku()
+                if (df["deezer_id"] == s["id"]).any():
+                    st.warning("Bu şarkı zaten ekli.")
+                else:
+                    yeni = pd.DataFrame([[s["artist"]["name"], s["title"], s["id"], hava]],
+                                        columns=COLS)
+                    veri_yaz(pd.concat([df, yeni], ignore_index=True), sha)
+                    st.success("Eklendi!")
+
+# ---------- Veri setini görme + dinleme ----------
+st.header("📚 Veri seti")
+df, _ = veri_oku()
+st.dataframe(df, use_container_width=True)
+if len(df):
+    i = st.selectbox("Dinlemek için şarkı seç", df.index,
+                     format_func=lambda i: f"{df.sanatci[i]} - {df.sarki[i]}  ({df.hava[i]})")
+    t = requests.get(f"https://api.deezer.com/track/{df.deezer_id[i]}", timeout=15).json()
+    st.audio(t["preview"])
