@@ -144,6 +144,26 @@ def veri_setine_ekle(satir):
     return True
 
 
+def veri_setine_toplu_ekle(satirlar):
+    """Birden fazla satırı tek yazımda ekler. Eklenen (yeni) satır sayısını döner."""
+    ek, sha = eklenenleri_oku()
+    mevcut = set(ek['deezer_id'].tolist()) if len(ek) and 'deezer_id' in ek.columns else set()
+    yeni_satirlar = [s for s in satirlar if s['deezer_id'] not in mevcut]
+    if not yeni_satirlar:
+        return 0
+    yeni = pd.concat([ek, pd.DataFrame(yeni_satirlar)], ignore_index=True)
+    api, headers = _gh()
+    body = {
+        'message': f"{len(yeni_satirlar)} şarkı eklendi",
+        'content': base64.b64encode(yeni.to_csv(index=False).encode('utf-8')).decode(),
+    }
+    if sha:
+        body['sha'] = sha
+    requests.put(api, headers=headers, json=body, timeout=30).raise_for_status()
+    yukle_veri.clear()
+    return len(yeni_satirlar)
+
+
 # ---------------------------------------------------------------------------
 # Model ve veri
 # ---------------------------------------------------------------------------
@@ -290,9 +310,10 @@ hava_model, duygu_model, metrikler = yukle_modeller(df, len(df))
 st.title("🎵 MelodiHava — Şarkının Hava Durumu & Duygu Tahmincisi")
 st.caption(f"İçerisinde {len(df)} hazır şarkı yüklüdür (Russell 2D Duygu Modeli + Random Forest).")
 
-tab1, tab_net, tab2, tab3 = st.tabs([
+tab1, tab_net, tab_toplu, tab2, tab3 = st.tabs([
     "🔍 Şarkı Söyle / Veri Setinden Seç",
     "🌐 Şarkı Bul, Dinle & Veri Setine Ekle",
+    "📚 Toplu Şarkı Ekle (Çoklu Eğitim)",
     "🎙️ MP3 / WAV Şarkı Yükle (Ses Analizi)",
     "📊 Veri Seti & Model Başarısı"
 ])
@@ -427,6 +448,101 @@ with tab_net:
                                 st.warning("Bu şarkı zaten eklenmiş.")
                         except Exception as e:
                             st.error(f"Kaydedilemedi: {e}")
+
+with tab_toplu:
+    st.info("Her satıra bir şarkı yaz (sanatçı + şarkı). Hepsi bulunup analiz edilir; etiketleri düzeltip tek seferde ekleyebilirsin. Model tek seferde, bir kez eğitilir.")
+
+    if 'toplu_mesaj' in st.session_state:
+        st.success(st.session_state.pop('toplu_mesaj'))
+
+    liste = st.text_area(
+        "Şarkı listesi (en fazla 15 satır):",
+        height=180,
+        placeholder="Tarkan Dudu\nCem Adrian Yan Yana\nColdplay Yellow",
+        key="toplu_liste",
+    )
+
+    if st.button("🔍 Bul ve analiz et", key="toplu_bul"):
+        satirlar_ham = [l.strip() for l in liste.splitlines() if l.strip()][:15]
+        if not satirlar_ham:
+            st.warning("Önce en az bir şarkı yaz.")
+        else:
+            kayitlar, ozellikler, bulunamayan, gorulen = [], {}, [], set()
+            ilerleme = st.progress(0.0)
+            for n, satir in enumerate(satirlar_ham):
+                ilerleme.progress(n / len(satirlar_ham), text=f"Analiz ediliyor: {satir}")
+                sonuc = deezer_ara(satir, 1)
+                if not sonuc or sonuc[0]['id'] in gorulen:
+                    bulunamayan.append(satir)
+                    continue
+                ses = onizleme_indir(sonuc[0]['preview'])
+                if ses is None:
+                    bulunamayan.append(satir)
+                    continue
+                try:
+                    oz = ses_baytindan_ozellik(ses, '.mp3')
+                except Exception:
+                    bulunamayan.append(satir)
+                    continue
+                gorulen.add(sonuc[0]['id'])
+                ozellikler[sonuc[0]['id']] = oz.iloc[0].to_dict()
+                kayitlar.append({
+                    'Ekle': True,
+                    'Sanatçı': sonuc[0]['sanatci'],
+                    'Şarkı': sonuc[0]['sarki'],
+                    'Hava': hava_model.predict(oz)[0],
+                    'Duygu': duygu_model.predict(oz)[0],
+                    'id': sonuc[0]['id'],
+                })
+            ilerleme.empty()
+            st.session_state['toplu_df'] = pd.DataFrame(kayitlar)
+            st.session_state['toplu_oz'] = ozellikler
+            st.session_state['toplu_yok'] = bulunamayan
+
+    if st.session_state.get('toplu_yok'):
+        st.warning("Bulunamayan veya analiz edilemeyen: " + ", ".join(st.session_state['toplu_yok']))
+
+    tdf = st.session_state.get('toplu_df')
+    if tdf is not None and len(tdf):
+        st.caption("Hava ve Duygu sütunları modelin tahminidir. Yanlış olanları kendi hissine göre değiştir, eklemek istemediklerin için 'Ekle' kutusunu kaldır.")
+        duzenlenen = st.data_editor(
+            tdf,
+            hide_index=True,
+            use_container_width=True,
+            key="toplu_editor",
+            disabled=['Sanatçı', 'Şarkı', 'id'],
+            column_config={
+                'id': None,
+                'Hava': st.column_config.SelectboxColumn('Hava', options=list(hava_model.classes_), required=True),
+                'Duygu': st.column_config.SelectboxColumn('Duygu', options=list(duygu_model.classes_), required=True),
+            },
+        )
+        secili = duzenlenen[duzenlenen['Ekle']]
+
+        if not github_hazir():
+            st.warning("Kalıcı kayıt için Secrets'ta GITHUB_TOKEN ve DATA_REPO ayarlanmalı.")
+        elif st.button(f"✅ Seçilen {len(secili)} şarkıyı veri setine ekle", key="toplu_ekle", disabled=len(secili) == 0):
+            ozellikler = st.session_state['toplu_oz']
+            satirlar = [{
+                'sanatci': r['Sanatçı'],
+                'sarki_adi': r['Şarkı'],
+                'tur': 'Eklenen',
+                **ozellikler[int(r['id'])],
+                'duygu': r['Duygu'],
+                'hava_durumu': r['Hava'],
+                'deezer_id': int(r['id']),
+            } for _, r in secili.iterrows()]
+            try:
+                eklenen = veri_setine_toplu_ekle(satirlar)
+                st.session_state['toplu_mesaj'] = (
+                    f"✅ {eklenen} yeni şarkı eklendi ve model yeniden eğitildi."
+                    + (f" ({len(satirlar) - eklenen} şarkı zaten ekliydi.)" if eklenen < len(satirlar) else "")
+                )
+                for k in ('toplu_df', 'toplu_oz', 'toplu_yok'):
+                    st.session_state.pop(k, None)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Kaydedilemedi: {e}")
 
 with tab2:
     st.info("Bilgisayarından herhangi bir `.mp3`, `.wav` veya `.ogg` şarkı dosyası yükle; ses dalgasından tempo, enerji ve akustiklik çıkarılıp modelle tahmin edilsin.")
