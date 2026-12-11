@@ -1,11 +1,15 @@
+import base64
+import io
 import json
 import os
-import tempfile
 import pickle
+import tempfile
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import requests
 import streamlit as st
 
 from model_egit import FEATURES, egit_ve_kaydet
@@ -41,6 +45,107 @@ DUYGU_IKON = {
     'Hüzünlü & Melankolik': '🥺',
 }
 
+EKLENEN_DOSYA = 'eklenen_sarkilar.csv'
+
+
+# ---------------------------------------------------------------------------
+# Deezer: şarkı arama + 30 sn önizleme (dinleme)
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def deezer_ara(sorgu, adet=5):
+    try:
+        r = requests.get('https://api.deezer.com/search',
+                         params={'q': sorgu, 'limit': adet}, timeout=15).json()
+    except Exception:
+        return []
+    sonuc = []
+    for s in r.get('data', []):
+        if s.get('preview'):
+            sonuc.append({
+                'id': s['id'],
+                'sanatci': s['artist']['name'],
+                'sarki': s['title'],
+                'preview': s['preview'],
+            })
+    return sonuc
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def onizleme_indir(url):
+    try:
+        return requests.get(url, timeout=30).content
+    except Exception:
+        return None
+
+
+def onizleme_cal(sanatci, sarki):
+    """Veri setindeki bir şarkının önizlemesini Deezer'dan bulup oynatır."""
+    sonuc = deezer_ara(f'artist:"{sanatci}" track:"{sarki}"', 1)
+    if not sonuc:
+        sonuc = deezer_ara(f'{sanatci} {sarki}', 1)
+    if not sonuc:
+        st.caption('🔇 Bu şarkı için dinleme önizlemesi bulunamadı.')
+        return
+    ses = onizleme_indir(sonuc[0]['preview'])
+    if ses:
+        st.audio(ses, format='audio/mp3')
+        st.caption(f"▶️ 30 sn önizleme (Deezer): {sonuc[0]['sanatci']} - {sonuc[0]['sarki']}")
+    else:
+        st.caption('🔇 Önizleme indirilemedi.')
+
+
+# ---------------------------------------------------------------------------
+# Kullanıcının eklediği şarkılar: ayrı bir GitHub reposunda CSV
+# (Streamlit Cloud'da yerel dosyalar kalıcı olmadığı için)
+# ---------------------------------------------------------------------------
+def github_hazir():
+    return 'GITHUB_TOKEN' in st.secrets and 'DATA_REPO' in st.secrets
+
+
+def _gh():
+    api = f"https://api.github.com/repos/{st.secrets['DATA_REPO']}/contents/{EKLENEN_DOSYA}"
+    headers = {
+        'Authorization': f"Bearer {st.secrets['GITHUB_TOKEN']}",
+        'Accept': 'application/vnd.github+json',
+    }
+    return api, headers
+
+
+def eklenenleri_oku():
+    """(DataFrame, sha) döner. Dosya yoksa boş DataFrame."""
+    if not github_hazir():
+        return pd.DataFrame(), None
+    api, headers = _gh()
+    r = requests.get(api, headers=headers, timeout=15)
+    if r.status_code == 404:
+        return pd.DataFrame(), None
+    r.raise_for_status()
+    j = r.json()
+    csv = base64.b64decode(j['content']).decode('utf-8')
+    return pd.read_csv(io.StringIO(csv)), j['sha']
+
+
+def veri_setine_ekle(satir):
+    """Satırı ekler. Zaten varsa False, eklendiyse True döner."""
+    ek, sha = eklenenleri_oku()
+    if len(ek) and 'deezer_id' in ek.columns and (ek['deezer_id'] == satir['deezer_id']).any():
+        return False
+    yeni = pd.concat([ek, pd.DataFrame([satir])], ignore_index=True)
+    api, headers = _gh()
+    body = {
+        'message': f"şarkı eklendi: {satir['sanatci']} - {satir['sarki_adi']}",
+        'content': base64.b64encode(yeni.to_csv(index=False).encode('utf-8')).decode(),
+    }
+    if sha:
+        body['sha'] = sha
+    requests.put(api, headers=headers, json=body, timeout=15).raise_for_status()
+    yukle_veri.clear()
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Model ve veri
+# ---------------------------------------------------------------------------
 @st.cache_resource
 def yukle_modeller():
     if not (os.path.exists('hava_modeli_v2.pkl') and os.path.exists('duygu_modeli_v2.pkl')):
@@ -53,9 +158,18 @@ def yukle_modeller():
         metrikler = json.load(f)
     return hava_model, duygu_model, metrikler
 
-@st.cache_data
+
+@st.cache_data(ttl=300)
 def yukle_veri():
-    return pd.read_csv('sarki_veri_seti.csv')
+    temel = pd.read_csv('sarki_veri_seti.csv')
+    try:
+        ek, _ = eklenenleri_oku()
+    except Exception:
+        ek = pd.DataFrame()
+    if len(ek):
+        temel = pd.concat([temel, ek], ignore_index=True)
+    return temel
+
 
 def tahmin_goster(ozellik_df, hava_model, duygu_model, baslik):
     hava_pred = hava_model.predict(ozellik_df)[0]
@@ -96,6 +210,7 @@ def tahmin_goster(ozellik_df, hava_model, duygu_model, baslik):
     fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 1])), height=320, margin=dict(t=25, b=25))
     st.plotly_chart(fig, use_container_width=True)
 
+
 def sesten_ozellik_cikar(dosya_yolu):
     import librosa
     y, sr = librosa.load(dosya_yolu, duration=45)
@@ -132,6 +247,18 @@ def sesten_ozellik_cikar(dosya_yolu):
         'tempo': round(tempo_val, 1),
     }])
 
+
+def ses_baytindan_ozellik(ses_bayt, uzanti):
+    with tempfile.NamedTemporaryFile(delete=False, suffix=uzanti) as tmp:
+        tmp.write(ses_bayt)
+        yol = tmp.name
+    try:
+        return sesten_ozellik_cikar(yol)
+    finally:
+        if os.path.exists(yol):
+            os.remove(yol)
+
+
 # --- Ana Uygulama ---
 df = yukle_veri()
 hava_model, duygu_model, metrikler = yukle_modeller()
@@ -139,8 +266,9 @@ hava_model, duygu_model, metrikler = yukle_modeller()
 st.title("🎵 MelodiHava — Şarkının Hava Durumu & Duygu Tahmincisi")
 st.caption(f"İçerisinde {len(df)} hazır şarkı yüklüdür (Russell 2D Duygu Modeli + Random Forest).")
 
-tab1, tab2, tab3 = st.tabs([
+tab1, tab_net, tab2, tab3 = st.tabs([
     "🔍 Şarkı Söyle / Veri Setinden Seç",
+    "🌐 Şarkı Bul, Dinle & Veri Setine Ekle",
     "🎙️ MP3 / WAV Şarkı Yükle (Ses Analizi)",
     "📊 Veri Seti & Model Başarısı"
 ])
@@ -156,12 +284,100 @@ with tab1:
         filtreli = df.head(100)
 
     if len(filtreli) == 0:
-        st.warning("Veri setinde bu isimle eşleşen şarkı bulunamadı. Başka bir şarkı dene veya MP3/WAV yükle sekmesini kullan.")
+        st.warning("Veri setinde bu isimle eşleşen şarkı bulunamadı. 'Şarkı Bul, Dinle & Veri Setine Ekle' sekmesinden internetten arayabilir ya da MP3/WAV yükleyebilirsin.")
     else:
         secenekler = [f"{r['sanatci']} - {r['sarki_adi']} ({r['tur']})" for _, r in filtreli.head(60).iterrows()]
         secilen_idx = st.selectbox("Eşleşen şarkılardan birini seç:", range(len(secenekler)), format_func=lambda i: secenekler[i])
         secilen_satir = filtreli.iloc[secilen_idx]
+
+        # Seçilen şarkıyı dinle
+        onizleme_cal(secilen_satir['sanatci'], secilen_satir['sarki_adi'])
+
         tahmin_goster(pd.DataFrame([secilen_satir[FEATURES]]), hava_model, duygu_model, f"{secilen_satir['sanatci']} - {secilen_satir['sarki_adi']}")
+
+with tab_net:
+    st.info("Şarkı adını yaz; önizlemesini dinle, ses analizinden hava tahminini gör. İstersen sen doğru etiketi seçip veri setine ekleyebilirsin.")
+    sorgu = st.text_input("Şarkı adı (sanatçı + şarkı, örn: Tarkan Dudu):", key="net_sorgu")
+
+    if sorgu.strip():
+        bulunan = deezer_ara(sorgu.strip(), 5)
+        if not bulunan:
+            st.warning("Şarkı bulunamadı. Sanatçı adını da ekleyerek tekrar dene.")
+        else:
+            idx = st.radio(
+                "Bulunan şarkılar:",
+                range(len(bulunan)),
+                format_func=lambda i: f"{bulunan[i]['sanatci']} - {bulunan[i]['sarki']}",
+            )
+            sec = bulunan[idx]
+            ses = onizleme_indir(sec['preview'])
+
+            if ses is None:
+                st.error("Önizleme indirilemedi, başka bir sonuç seç ya da tekrar dene.")
+            else:
+                st.audio(ses, format='audio/mp3')
+
+                if st.button("🔮 Havasını tahmin et", key="net_tahmin"):
+                    with st.spinner("Ses özellikleri analiz ediliyor..."):
+                        ozellik = ses_baytindan_ozellik(ses, '.mp3')
+                    st.session_state['net_sonuc'] = {
+                        'id': sec['id'],
+                        'sanatci': sec['sanatci'],
+                        'sarki': sec['sarki'],
+                        'ozellik': ozellik,
+                    }
+
+                s = st.session_state.get('net_sonuc')
+                if s and s['id'] == sec['id']:
+                    st.write("**Sesten Çıkarılan Özellikler:**", s['ozellik'])
+                    tahmin_goster(s['ozellik'], hava_model, duygu_model, f"{s['sanatci']} - {s['sarki']}")
+
+                    st.markdown("---")
+                    st.subheader("➕ Veri setine ekle")
+                    st.caption("Modelin tahmini yanlışsa kendi hissettiğin doğru etiketi seç.")
+
+                    hava_listesi = list(HAVA_IKON.keys())
+                    duygu_listesi = list(DUYGU_IKON.keys())
+                    hava_tahmin = hava_model.predict(s['ozellik'])[0]
+                    duygu_tahmin = duygu_model.predict(s['ozellik'])[0]
+
+                    e1, e2 = st.columns(2)
+                    with e1:
+                        hava_secim = st.selectbox(
+                            "Bu şarkı hangi hava?",
+                            hava_listesi,
+                            index=hava_listesi.index(hava_tahmin) if hava_tahmin in hava_listesi else 0,
+                            format_func=lambda k: f"{HAVA_IKON[k]} {k}",
+                            key=f"hava_{s['id']}",
+                        )
+                    with e2:
+                        duygu_secim = st.selectbox(
+                            "Hangi duyguyu uyandırıyor?",
+                            duygu_listesi,
+                            index=duygu_listesi.index(duygu_tahmin) if duygu_tahmin in duygu_listesi else 0,
+                            format_func=lambda k: f"{DUYGU_IKON[k]} {k}",
+                            key=f"duygu_{s['id']}",
+                        )
+
+                    if not github_hazir():
+                        st.warning("Kalıcı kayıt için Secrets'ta GITHUB_TOKEN ve DATA_REPO ayarlanmalı.")
+                    elif st.button("✅ Veri setine ekle", key=f"ekle_{s['id']}"):
+                        satir = {
+                            'sanatci': s['sanatci'],
+                            'sarki_adi': s['sarki'],
+                            'tur': 'Eklenen',
+                            **s['ozellik'].iloc[0].to_dict(),
+                            'duygu': duygu_secim,
+                            'hava_durumu': hava_secim,
+                            'deezer_id': s['id'],
+                        }
+                        try:
+                            if veri_setine_ekle(satir):
+                                st.success("Şarkı veri setine eklendi! 🎉")
+                            else:
+                                st.warning("Bu şarkı zaten eklenmiş.")
+                        except Exception as e:
+                            st.error(f"Kaydedilemedi: {e}")
 
 with tab2:
     st.info("Bilgisayarından herhangi bir `.mp3`, `.wav` veya `.ogg` şarkı dosyası yükle; ses dalgasından tempo, enerji ve akustiklik çıkarılıp modelle tahmin edilsin.")
@@ -195,64 +411,3 @@ with tab3:
     )
     st.plotly_chart(fig_scatter, use_container_width=True)
     st.dataframe(df.head(100), use_container_width=True)
-
-import base64, io, requests, pandas as pd, streamlit as st
-
-REPO = st.secrets["DATA_REPO"]
-API = f"https://api.github.com/repos/{REPO}/contents/sarkilar.csv"
-H = {"Authorization": f"Bearer {st.secrets['GITHUB_TOKEN']}",
-     "Accept": "application/vnd.github+json"}
-HAVA = ["☀️ Güneşli", "🌧️ Yağmurlu", "⛈️ Fırtınalı", "❄️ Karlı", "🌫️ Sisli"]
-COLS = ["sanatci", "sarki", "deezer_id", "hava"]
-
-def veri_oku():
-    r = requests.get(API, headers=H, timeout=15)
-    if r.status_code == 404:
-        return pd.DataFrame(columns=COLS), None
-    r.raise_for_status()
-    j = r.json()
-    csv = base64.b64decode(j["content"]).decode("utf-8")
-    return pd.read_csv(io.StringIO(csv)), j["sha"]
-
-def veri_yaz(df, sha):
-    body = {"message": "şarkı eklendi",
-            "content": base64.b64encode(df.to_csv(index=False).encode()).decode()}
-    if sha:
-        body["sha"] = sha
-    requests.put(API, headers=H, json=body, timeout=15).raise_for_status()
-
-# ---------- Şarkı ekleme + dinleme ----------
-st.header("🎧 Şarkı ekle")
-q = st.text_input("Şarkı ara (sanatçı + şarkı adı)")
-if q:
-    sonuc = requests.get("https://api.deezer.com/search",
-                         params={"q": q, "limit": 5}, timeout=15).json().get("data", [])
-    for s in sonuc:
-        c1, c2 = st.columns([3, 2])
-        with c1:
-            st.write(f"**{s['artist']['name']}** - {s['title']}")
-            st.audio(s["preview"])          # 30 sn dinleme
-        with c2:
-            hava = st.selectbox("Bu şarkı hangi hava?", HAVA, key=f"h{s['id']}")
-            if st.button("Veri setine ekle", key=f"b{s['id']}"):
-                df, sha = veri_oku()
-                if (df["deezer_id"] == s["id"]).any():
-                    st.warning("Bu şarkı zaten ekli.")
-                else:
-                    yeni = pd.DataFrame([[s["artist"]["name"], s["title"], s["id"], hava]],
-                                        columns=COLS)
-                    veri_yaz(pd.concat([df, yeni], ignore_index=True), sha)
-                    st.success("Eklendi!")
-
-# ---------- Veri setini görme + dinleme ----------
-st.header("📚 Veri seti")
-def veri_oku():
-    r = requests.get(API, headers=H, timeout=15)
-    if r.status_code == 404:
-        return pd.DataFrame(columns=COLS), None
-    if r.status_code != 200:
-        st.error(f"GitHub hatası {r.status_code}: {r.json().get('message')}")
-        st.stop()
-    j = r.json()
-    csv = base64.b64decode(j["content"]).decode("utf-8")
-    return pd.read_csv(io.StringIO(csv)), j["sha"]
