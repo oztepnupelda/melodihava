@@ -1,0 +1,197 @@
+import json
+import os
+import tempfile
+import pickle
+import numpy as np
+import pandas as pd
+import plotly.express as px
+import plotly.graph_objects as go
+import streamlit as st
+
+from model_egit import FEATURES, egit_ve_kaydet
+
+st.set_page_config(page_title='MelodiHava AI', page_icon='🎵', layout='wide')
+
+st.markdown("""
+<style>
+.stApp {
+    background: linear-gradient(135deg, #fdf8f5 0%, #f5f0ff 50%, #eef7ff 100%);
+}
+.kart {
+    background: rgba(255, 255, 255, 0.88);
+    border-radius: 20px;
+    padding: 20px;
+    border: 1px solid #ede9fe;
+    box-shadow: 0 8px 24px rgba(109, 40, 217, 0.07);
+}
+</style>
+""", unsafe_allow_html=True)
+
+HAVA_IKON = {
+    'Güneşli & Sıcak': '☀️',
+    'Rüzgarlı & Fırtınalı': '⛈️',
+    'Yağmurlu & Puslu': '🌧️',
+    'Gece Yarısı & Yıldızlı': '🌙',
+}
+
+DUYGU_IKON = {
+    'Neşeli & Coşkulu': '😄',
+    'Güçlü & Gaz Verici': '🔥',
+    'Sakin & Huzurlu': '😌',
+    'Hüzünlü & Melankolik': '🥺',
+}
+
+@st.cache_resource
+def yukle_modeller():
+    if not (os.path.exists('hava_modeli_v2.pkl') and os.path.exists('duygu_modeli_v2.pkl')):
+        egit_ve_kaydet('sarki_veri_seti.csv')
+    with open('hava_modeli_v2.pkl', 'rb') as f:
+        hava_model = pickle.load(f)
+    with open('duygu_modeli_v2.pkl', 'rb') as f:
+        duygu_model = pickle.load(f)
+    with open('model_metrikleri_v2.json', 'r', encoding='utf-8') as f:
+        metrikler = json.load(f)
+    return hava_model, duygu_model, metrikler
+
+@st.cache_data
+def yukle_veri():
+    return pd.read_csv('sarki_veri_seti.csv')
+
+def tahmin_goster(ozellik_df, hava_model, duygu_model, baslik):
+    hava_pred = hava_model.predict(ozellik_df)[0]
+    hava_probs = dict(zip(hava_model.classes_, hava_model.predict_proba(ozellik_df)[0]))
+    duygu_pred = duygu_model.predict(ozellik_df)[0]
+    duygu_probs = dict(zip(duygu_model.classes_, duygu_model.predict_proba(ozellik_df)[0]))
+
+    st.subheader(f"🎧 {baslik}")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown(f"""
+        <div class="kart">
+            <div style="font-size:13px; color:#6b7280; font-weight:600;">HİSSETTİRDİĞİ HAVA DURUMU</div>
+            <div style="font-size:26px; font-weight:800; margin:6px 0;">{HAVA_IKON.get(hava_pred, '🌤️')} {hava_pred}</div>
+        </div>
+        """, unsafe_allow_html=True)
+        for k, v in sorted(hava_probs.items(), key=lambda x: -x[1]):
+            st.progress(float(v), text=f"{HAVA_IKON.get(k, '')} {k}: %{round(v*100)}")
+
+    with c2:
+        st.markdown(f"""
+        <div class="kart">
+            <div style="font-size:13px; color:#6b7280; font-weight:600;">UYANDIRDIĞI DUYGU</div>
+            <div style="font-size:26px; font-weight:800; margin:6px 0;">{DUYGU_IKON.get(duygu_pred, '✨')} {duygu_pred}</div>
+        </div>
+        """, unsafe_allow_html=True)
+        for k, v in sorted(duygu_probs.items(), key=lambda x: -x[1]):
+            st.progress(float(v), text=f"{DUYGU_IKON.get(k, '')} {k}: %{round(v*100)}")
+
+    row = ozellik_df.iloc[0]
+    tempo_norm = min(1.0, max(0.0, (row['tempo'] - 50) / 140.0))
+    fig = go.Figure(data=go.Scatterpolar(
+        r=[row['valence'], row['energy'], row['danceability'], row['acousticness'], row['instrumentalness'], tempo_norm],
+        theta=['Mutluluk', 'Enerji', 'Ritim/Dans', 'Akustiklik', 'Enstrümantal', 'Tempo'],
+        fill='toself',
+        line_color='#8b5cf6'
+    ))
+    fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 1])), height=320, margin=dict(t=25, b=25))
+    st.plotly_chart(fig, use_container_width=True)
+
+def sesten_ozellik_cikar(dosya_yolu):
+    import librosa
+    y, sr = librosa.load(dosya_yolu, duration=45)
+    y = librosa.util.normalize(y)
+
+    tempo, _ = librosa.beat.beat_track(y=y, sr=sr)
+    tempo_val = float(np.atleast_1d(tempo)[0])
+
+    # Normalize edilmis RMS enerjisi ve vurus yogunlugu
+    rms = float(np.mean(librosa.feature.rms(y=y)))
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr)
+    onset_mean = float(np.mean(onset_env))
+    energy = float(np.clip(rms * 2.2 + onset_mean * 0.14, 0.08, 0.96))
+
+    centroid = float(np.mean(librosa.feature.spectral_centroid(y=y, sr=sr)))
+    acousticness = float(np.clip(1.0 - (centroid / 4200.0), 0.02, 0.96))
+    danceability = float(np.clip(onset_mean / 2.6, 0.15, 0.95))
+
+    flatness = float(np.mean(librosa.feature.spectral_flatness(y=y)))
+    instrumentalness = float(np.clip(flatness * 6.5, 0.0, 0.95))
+
+    zcr = float(np.mean(librosa.feature.zero_crossing_rate(y=y)))
+    chroma = librosa.feature.chroma_stft(y=y, sr=sr)
+    # Kaba harmonik parlaklik + tempo ile valence tahmini
+    chroma_std = float(np.std(np.mean(chroma, axis=1)))
+    valence = float(np.clip(0.32 + (tempo_val - 80) / 220.0 + zcr * 0.9 + chroma_std * 0.6 - acousticness * 0.18, 0.08, 0.95))
+
+    return pd.DataFrame([{
+        'valence': round(valence, 3),
+        'energy': round(energy, 3),
+        'acousticness': round(acousticness, 3),
+        'danceability': round(danceability, 3),
+        'instrumentalness': round(instrumentalness, 3),
+        'tempo': round(tempo_val, 1),
+    }])
+
+# --- Ana Uygulama ---
+df = yukle_veri()
+hava_model, duygu_model, metrikler = yukle_modeller()
+
+st.title("🎵 MelodiHava — Şarkının Hava Durumu & Duygu Tahmincisi")
+st.caption(f"İçerisinde {len(df)} hazır şarkı yüklüdür (Russell 2D Duygu Modeli + Random Forest).")
+
+tab1, tab2, tab3 = st.tabs([
+    "🔍 Şarkı Söyle / Veri Setinden Seç",
+    "🎙️ MP3 / WAV Şarkı Yükle (Ses Analizi)",
+    "📊 Veri Seti & Model Başarısı"
+])
+
+with tab1:
+    arama = st.text_input("Şarkı veya sanatçı adı yaz (örn: UZI, Tarkan, Cem Adrian, Coldplay):", "")
+    if arama.strip():
+        filtreli = df[
+            df['sarki_adi'].str.contains(arama, case=False, na=False) |
+            df['sanatci'].str.contains(arama, case=False, na=False)
+        ]
+    else:
+        filtreli = df.head(100)
+
+    if len(filtreli) == 0:
+        st.warning("Veri setinde bu isimle eşleşen şarkı bulunamadı. Başka bir şarkı dene veya MP3/WAV yükle sekmesini kullan.")
+    else:
+        secenekler = [f"{r['sanatci']} - {r['sarki_adi']} ({r['tur']})" for _, r in filtreli.head(60).iterrows()]
+        secilen_idx = st.selectbox("Eşleşen şarkılardan birini seç:", range(len(secenekler)), format_func=lambda i: secenekler[i])
+        secilen_satir = filtreli.iloc[secilen_idx]
+        tahmin_goster(pd.DataFrame([secilen_satir[FEATURES]]), hava_model, duygu_model, f"{secilen_satir['sanatci']} - {secilen_satir['sarki_adi']}")
+
+with tab2:
+    st.info("Bilgisayarından herhangi bir `.mp3`, `.wav` veya `.ogg` şarkı dosyası yükle; ses dalgasından tempo, enerji ve akustiklik çıkarılıp modelle tahmin edilsin.")
+    yuklenen = st.file_uploader("Şarkı dosyası seç", type=["mp3", "wav", "ogg"])
+    if yuklenen is not None:
+        st.audio(yuklenen)
+        with st.spinner("Ses özellikleri analiz ediliyor..."):
+            suffix = os.path.splitext(yuklenen.name)[1]
+            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+                tmp.write(yuklenen.read())
+                tmp_yolu = tmp.name
+            try:
+                ses_df = sesten_ozellik_cikar(tmp_yolu)
+                st.write("**Sesten Çıkarılan Özellikler:**", ses_df)
+                tahmin_goster(ses_df, hava_model, duygu_model, yuklenen.name)
+            finally:
+                if os.path.exists(tmp_yolu):
+                    os.remove(tmp_yolu)
+
+with tab3:
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Toplam Şarkı", f"{len(df)}")
+    m2.metric("Hava Durumu Modeli Doğruluğu", f"%{metrikler['hava_durumu']['accuracy']}")
+    m3.metric("Duygu Modeli Doğruluğu", f"%{metrikler['duygu']['accuracy']}")
+
+    fig_scatter = px.scatter(
+        df.sample(min(600, len(df)), random_state=42),
+        x="valence", y="energy", color="duygu",
+        hover_data=["sanatci", "sarki_adi", "hava_durumu"],
+        title="Şarkıların Mutluluk (Valence) ve Enerji (Energy) Dağılımı (Russell Duygu Modeli)"
+    )
+    st.plotly_chart(fig_scatter, use_container_width=True)
+    st.dataframe(df.head(100), use_container_width=True)
