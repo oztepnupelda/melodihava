@@ -465,6 +465,7 @@ def kalibrasyon_calistir(df, n):
 
 
 # --- Ana Uygulama ---
+gr.tema()
 df = yukle_veri()
 hava_model, duygu_model, metrikler = yukle_modeller(df, len(df))
 
