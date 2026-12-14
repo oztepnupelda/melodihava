@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import os
 import tempfile
 
@@ -45,7 +46,8 @@ DUYGU_IKON = {
 
 EKLENEN_DOSYA = 'eklenen_sarkilar.csv'
 # Senin eklediğin şarkılar eğitimde bu kadar "kat" ağırlıkla sayılır
-EKLENEN_AGIRLIK = 20
+EKLENEN_AGIRLIK = 5
+KALIBRASYON_DOSYA = 'kalibrasyon.json'
 
 
 # ---------------------------------------------------------------------------
@@ -102,8 +104,8 @@ def github_hazir():
     return 'GITHUB_TOKEN' in st.secrets and 'DATA_REPO' in st.secrets
 
 
-def _gh():
-    api = f"https://api.github.com/repos/{st.secrets['DATA_REPO']}/contents/{EKLENEN_DOSYA}"
+def _gh(dosya=EKLENEN_DOSYA):
+    api = f"https://api.github.com/repos/{st.secrets['DATA_REPO']}/contents/{dosya}"
     headers = {
         'Authorization': f"Bearer {st.secrets['GITHUB_TOKEN']}",
         'Accept': 'application/vnd.github+json',
@@ -191,12 +193,12 @@ def yukle_modeller(_df, satir_sayisi):
             tr, te = train_test_split(idx, test_size=0.2, random_state=42)
 
         # Doğruluk ölçümü için ayrı bir model
-        olcum = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1)
+        olcum = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1, class_weight='balanced')
         olcum.fit(X.iloc[tr], y.iloc[tr], sample_weight=agirlik[tr])
         metrikler[hedef] = {'accuracy': round(float(olcum.score(X.iloc[te], y.iloc[te])) * 100, 1)}
 
         # Asıl kullanılan model: tüm veriyle eğitilir
-        model = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1)
+        model = RandomForestClassifier(n_estimators=300, random_state=42, n_jobs=-1, class_weight='balanced')
         model.fit(X, y, sample_weight=agirlik)
         modeller[hedef] = model
 
@@ -292,7 +294,8 @@ def sesten_ozellik_cikar(dosya_yolu):
     }])
 
 
-def ses_baytindan_ozellik(ses_bayt, uzanti):
+def ham_ozellik_baytindan(ses_bayt, uzanti):
+    """Kalibrasyonsuz (ham) ses analizi."""
     with tempfile.NamedTemporaryFile(delete=False, suffix=uzanti) as tmp:
         tmp.write(ses_bayt)
         yol = tmp.name
@@ -301,6 +304,126 @@ def ses_baytindan_ozellik(ses_bayt, uzanti):
     finally:
         if os.path.exists(yol):
             os.remove(yol)
+
+
+# ---------------------------------------------------------------------------
+# Kalibrasyon: ses analizinin çıktısını veri setinin dağılımına oturtur
+# ---------------------------------------------------------------------------
+def kalibrasyon_oku():
+    if not github_hazir():
+        return None, None
+    api, headers = _gh(KALIBRASYON_DOSYA)
+    r = requests.get(api, headers=headers, timeout=15)
+    if r.status_code == 404:
+        return None, None
+    r.raise_for_status()
+    j = r.json()
+    return json.loads(base64.b64decode(j['content']).decode('utf-8')), j['sha']
+
+
+def kalibrasyon_yaz(kal, sha):
+    api, headers = _gh(KALIBRASYON_DOSYA)
+    body = {
+        'message': 'kalibrasyon güncellendi',
+        'content': base64.b64encode(json.dumps(kal, ensure_ascii=False).encode('utf-8')).decode(),
+    }
+    if sha:
+        body['sha'] = sha
+    requests.put(api, headers=headers, json=body, timeout=30).raise_for_status()
+    yukle_kalibrasyon.clear()
+
+
+@st.cache_data(ttl=300)
+def yukle_kalibrasyon():
+    try:
+        kal, _ = kalibrasyon_oku()
+    except Exception:
+        kal = None
+    return kal
+
+
+def kalibre_et(oz_df):
+    """Kalibrasyon varsa ses analizi değerlerini veri seti ölçeğine çevirir."""
+    kal = yukle_kalibrasyon()
+    if not kal:
+        return oz_df
+    out = oz_df.copy()
+    for f in FEATURES:
+        k = kal.get(f)
+        if not k:
+            continue
+        if 'sabit' in k:
+            out[f] = k['sabit']
+        else:
+            ses_q = np.array(k['ses'], dtype=float)
+            veri_q = np.array(k['veri'], dtype=float)
+            p = np.linspace(0, 1, len(ses_q))
+            yuzdelik = np.interp(out[f].astype(float), ses_q, p)
+            out[f] = np.interp(yuzdelik, np.linspace(0, 1, len(veri_q)), veri_q)
+    return out.round(3)
+
+
+def ses_baytindan_ozellik(ses_bayt, uzanti):
+    return kalibre_et(ham_ozellik_baytindan(ses_bayt, uzanti))
+
+
+def kalibrasyon_calistir(df, n):
+    """Veri setinden n şarkının önizlemesini analiz edip ses analizi ile veri seti değerlerini karşılaştırır."""
+    temel = df[df['tur'] != 'Eklenen'] if 'tur' in df.columns else df
+    ornek = temel.sample(min(n * 3, len(temel)))
+    ses_v, veri_v = [], []
+    ilerleme = st.progress(0.0)
+    for _, r in ornek.iterrows():
+        if len(ses_v) >= n:
+            break
+        ilerleme.progress(min(len(ses_v) / n, 1.0), text=f"{len(ses_v)}/{n} şarkı analiz edildi")
+        sonuc = deezer_ara(f'artist:"{r["sanatci"]}" track:"{r["sarki_adi"]}"', 1)
+        if not sonuc:
+            continue
+        ses = onizleme_indir(sonuc[0]['preview'])
+        if ses is None:
+            continue
+        try:
+            oz = ham_ozellik_baytindan(ses, '.mp3')
+        except Exception:
+            continue
+        ses_v.append(oz.iloc[0][FEATURES].astype(float).values)
+        veri_v.append(r[FEATURES].astype(float).values)
+    ilerleme.empty()
+
+    if len(ses_v) < 20:
+        st.error(f"Yalnızca {len(ses_v)} şarkı bulunup analiz edilebildi (en az 20 gerekir). Veri setindeki şarkılar Deezer'da bulunamıyor olabilir.")
+        return
+
+    ses_a, veri_a = np.array(ses_v), np.array(veri_v)
+    q = np.linspace(0, 1, 101)
+    kal = {'n': len(ses_a), 'rapor': {}}
+    bilgili = 0
+    for j, f in enumerate(FEATURES):
+        rho = pd.Series(ses_a[:, j]).corr(pd.Series(veri_a[:, j]), method='spearman')
+        rho = 0.0 if np.isnan(rho) else float(rho)
+        kal['rapor'][f] = round(rho, 2)
+        hedef = temel[f].astype(float).dropna()
+        if rho >= 0.2:
+            bilgili += 1
+            kal[f] = {
+                'ses': np.quantile(ses_a[:, j], q).round(4).tolist(),
+                'veri': np.quantile(hedef, q).round(4).tolist(),
+            }
+        else:
+            kal[f] = {'sabit': round(float(hedef.median()), 4)}
+
+    if bilgili < 2:
+        st.error(
+            "Ses analizi, veri setindeki değerlerle yeterince ilişkili çıkmadı "
+            f"(korelasyonlar: {kal['rapor']}). Bu durumda kalibrasyon işe yaramaz ve kaydedilmedi."
+        )
+        return
+
+    _, sha = kalibrasyon_oku()
+    kalibrasyon_yaz(kal, sha)
+    st.session_state['kal_mesaj'] = f"✅ Kalibrasyon kaydedildi ({len(ses_a)} şarkı, {bilgili}/{len(FEATURES)} özellik ayarlandı)."
+    st.rerun()
 
 
 # --- Ana Uygulama ---
@@ -555,7 +678,7 @@ with tab2:
                 tmp.write(yuklenen.read())
                 tmp_yolu = tmp.name
             try:
-                ses_df = sesten_ozellik_cikar(tmp_yolu)
+                ses_df = kalibre_et(sesten_ozellik_cikar(tmp_yolu))
                 st.write("**Sesten Çıkarılan Özellikler:**", ses_df)
                 tahmin_goster(ses_df, hava_model, duygu_model, yuklenen.name)
             finally:
@@ -577,4 +700,32 @@ with tab3:
         title="Şarkıların Mutluluk (Valence) ve Enerji (Energy) Dağılımı (Russell Duygu Modeli)"
     )
     st.plotly_chart(fig_scatter, use_container_width=True)
+
+    d1, d2 = st.columns(2)
+    with d1:
+        st.write("**Hava etiketi dağılımı**")
+        st.bar_chart(df['hava_durumu'].value_counts())
+    with d2:
+        st.write("**Duygu etiketi dağılımı**")
+        st.bar_chart(df['duygu'].value_counts())
+
+    with st.expander("🛠️ Ses analizini kalibre et (tahminler hep aynı havaya kayıyorsa)"):
+        if 'kal_mesaj' in st.session_state:
+            st.success(st.session_state.pop('kal_mesaj'))
+        kal = yukle_kalibrasyon()
+        if kal:
+            st.write(f"Kalibrasyon aktif ({kal['n']} şarkıyla). Korelasyon, ses analizinin veri setindeki değerle ne kadar uyuştuğunu gösterir.")
+            st.dataframe(pd.DataFrame([{
+                'Özellik': f,
+                'Korelasyon': kal['rapor'].get(f),
+                'Durum': 'ayarlandı' if 'ses' in kal.get(f, {}) else 'sabitlendi (zayıf bağ)',
+            } for f in FEATURES]), hide_index=True)
+        else:
+            st.write("Henüz kalibrasyon yok. Yüklediğin ve internetten bulduğun şarkıların tahmini ham ses analizine dayanıyor.")
+        n_kal = st.slider("Kaç şarkıyla kalibre edilsin?", 30, 100, 50, step=10)
+        if not github_hazir():
+            st.warning("Kalibrasyonu kaydetmek için Secrets'ta GITHUB_TOKEN ve DATA_REPO ayarlanmalı.")
+        elif st.button("Kalibrasyonu çalıştır", key="kal_calistir"):
+            kalibrasyon_calistir(df, n_kal)
+
     st.dataframe(df.head(100), use_container_width=True)
