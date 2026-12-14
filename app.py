@@ -724,7 +724,7 @@ with tab3:
     m2.metric("Hava Durumu Modeli Doğruluğu", f"%{metrikler['hava_durumu']['accuracy']}")
     m3.metric("Duygu Modeli Doğruluğu", f"%{metrikler['duygu']['accuracy']}")
 
-       st.subheader("Şarkıların duygu haritası")
+    st.subheader("Şarkıların duygu haritası")
     gr.duygu_haritasi(df)
 
     d1, d2 = st.columns(2)
