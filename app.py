@@ -13,6 +13,7 @@ import requests
 import streamlit as st
 
 from model_egit import FEATURES
+import grafikler as gr
 
 st.set_page_config(page_title='MelodiHava AI', page_icon='🎵', layout='wide')
 
@@ -218,48 +219,28 @@ def yukle_veri():
         temel = pd.concat([temel, ek], ignore_index=True)
     return temel
 
-
 def tahmin_goster(ozellik_df, hava_model, duygu_model, baslik):
-    hava_pred = hava_model.predict(ozellik_df)[0]
     hava_probs = dict(zip(hava_model.classes_, hava_model.predict_proba(ozellik_df)[0]))
-    duygu_pred = duygu_model.predict(ozellik_df)[0]
     duygu_probs = dict(zip(duygu_model.classes_, duygu_model.predict_proba(ozellik_df)[0]))
+    hava_pred = max(hava_probs, key=hava_probs.get)
+    duygu_pred = max(duygu_probs, key=duygu_probs.get)
 
     st.subheader(f"🎧 {baslik}")
     kaynak = ozellik_df.attrs.get('kaynak')
     if kaynak:
         st.caption(kaynak)
+    anahtar = f"{baslik}_{kaynak}"
+
     c1, c2 = st.columns(2)
     with c1:
-        st.markdown(f"""
-        <div class="kart">
-            <div style="font-size:13px; color:#6b7280; font-weight:600;">HİSSETTİRDİĞİ HAVA DURUMU</div>
-            <div style="font-size:26px; font-weight:800; margin:6px 0;">{HAVA_IKON.get(hava_pred, '🌤️')} {hava_pred}</div>
-        </div>
-        """, unsafe_allow_html=True)
-        for k, v in sorted(hava_probs.items(), key=lambda x: -x[1]):
-            st.progress(float(v), text=f"{HAVA_IKON.get(k, '')} {k}: %{round(v*100)}")
-
+        st.markdown(f"#### {HAVA_IKON.get(hava_pred, '🌤️')} {hava_pred}")
+        gr.olasilik_grafigi(hava_probs, gr.HAVA_RENK, HAVA_IKON, f"hava_{anahtar}")
     with c2:
-        st.markdown(f"""
-        <div class="kart">
-            <div style="font-size:13px; color:#6b7280; font-weight:600;">UYANDIRDIĞI DUYGU</div>
-            <div style="font-size:26px; font-weight:800; margin:6px 0;">{DUYGU_IKON.get(duygu_pred, '✨')} {duygu_pred}</div>
-        </div>
-        """, unsafe_allow_html=True)
-        for k, v in sorted(duygu_probs.items(), key=lambda x: -x[1]):
-            st.progress(float(v), text=f"{DUYGU_IKON.get(k, '')} {k}: %{round(v*100)}")
+        st.markdown(f"#### {DUYGU_IKON.get(duygu_pred, '✨')} {duygu_pred}")
+        gr.olasilik_grafigi(duygu_probs, gr.DUYGU_RENK, DUYGU_IKON, f"duygu_{anahtar}")
 
-    row = ozellik_df.iloc[0]
-    tempo_norm = min(1.0, max(0.0, (row['tempo'] - 50) / 140.0))
-    fig = go.Figure(data=go.Scatterpolar(
-        r=[row['valence'], row['energy'], row['danceability'], row['acousticness'], row['instrumentalness'], tempo_norm],
-        theta=['Mutluluk', 'Enerji', 'Ritim/Dans', 'Akustiklik', 'Enstrümantal', 'Tempo'],
-        fill='toself',
-        line_color='#8b5cf6'
-    ))
-    fig.update_layout(polar=dict(radialaxis=dict(visible=True, range=[0, 1])), height=320, margin=dict(t=25, b=25))
-    st.plotly_chart(fig, use_container_width=True)
+    gr.radar_grafigi(ozellik_df.iloc[0], gr.HAVA_RENK.get(hava_pred, '#8B5CF6'), f"radar_{anahtar}")
+
 
 
 def sesten_ozellik_cikar(dosya_yolu):
@@ -743,22 +724,16 @@ with tab3:
     m2.metric("Hava Durumu Modeli Doğruluğu", f"%{metrikler['hava_durumu']['accuracy']}")
     m3.metric("Duygu Modeli Doğruluğu", f"%{metrikler['duygu']['accuracy']}")
 
-    fig_scatter = px.scatter(
-        df.sample(min(600, len(df)), random_state=42),
-        x="valence", y="energy", color="duygu",
-        hover_data=["sanatci", "sarki_adi", "hava_durumu"],
-        title="Şarkıların Mutluluk (Valence) ve Enerji (Energy) Dağılımı (Russell Duygu Modeli)"
-    )
-    st.plotly_chart(fig_scatter, use_container_width=True)
+       st.subheader("Şarkıların duygu haritası")
+    gr.duygu_haritasi(df)
 
     d1, d2 = st.columns(2)
     with d1:
         st.write("**Hava etiketi dağılımı**")
-        st.bar_chart(df['hava_durumu'].value_counts())
+        gr.dagilim_grafigi(df['hava_durumu'], gr.HAVA_RENK, HAVA_IKON, "dag_hava")
     with d2:
         st.write("**Duygu etiketi dağılımı**")
-        st.bar_chart(df['duygu'].value_counts())
-
+        gr.dagilim_grafigi(df['duygu'], gr.DUYGU_RENK, DUYGU_IKON, "dag_duygu")
     with st.expander("🛠️ Ses analizini kalibre et (tahminler hep aynı havaya kayıyorsa)"):
         if 'kal_mesaj' in st.session_state:
             st.success(st.session_state.pop('kal_mesaj'))
