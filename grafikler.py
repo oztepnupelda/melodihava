@@ -3,19 +3,19 @@ import plotly.graph_objects as go
 import streamlit as st
 
 HAVA_RENK = {
-    'Güneşli & Sıcak': '#F59E0B',
-    'Rüzgarlı & Fırtınalı': '#7C3AED',
-    'Yağmurlu & Puslu': '#0E8FB5',
-    'Gece Yarısı & Yıldızlı': '#27357E',
+    'Güneşli & Sıcak': '#FF7F9F',
+    'Rüzgarlı & Fırtınalı': '#9D4EDD',
+    'Yağmurlu & Puslu': '#6F8FD8',
+    'Gece Yarısı & Yıldızlı': '#5A3D7A',
 }
 DUYGU_RENK = {
-    'Neşeli & Coşkulu': '#F59E0B',
-    'Güçlü & Gaz Verici': '#E5484D',
-    'Sakin & Huzurlu': '#12A594',
-    'Hüzünlü & Melankolik': '#4C6FBF',
+    'Neşeli & Coşkulu': '#FF8FB1',
+    'Güçlü & Gaz Verici': '#D6336C',
+    'Sakin & Huzurlu': '#B980E8',
+    'Hüzünlü & Melankolik': '#7B8CDE',
 }
-YAZI = '#2E2A47'
-IZGARA = 'rgba(46,42,71,0.10)'
+YAZI = '#6B2148'
+IZGARA = 'rgba(214,51,108,0.16)'
 SEFFAF = 'rgba(0,0,0,0)'
 
 
@@ -27,7 +27,7 @@ def _rgba(hex_renk, a):
 def _ciz(fig, yukseklik, key, **ayar):
     ayar.setdefault('margin', dict(l=10, r=10, t=10, b=10))
     fig.update_layout(height=yukseklik, paper_bgcolor=SEFFAF, plot_bgcolor=SEFFAF,
-                      font=dict(color=YAZI, size=13), **ayar)
+                      font=dict(family='Quicksand, sans-serif', color=YAZI, size=14), **ayar)
     st.plotly_chart(fig, use_container_width=True, theme=None, key=key,
                     config={'displayModeBar': False})
 
@@ -95,3 +95,50 @@ def dagilim_grafigi(seri, renkler, ikonlar, key):
     s = seri.value_counts()
     _cubuk([f"{ikonlar.get(k, '')} {k}" for k in s.index], s.values.tolist(),
            [renkler.get(k, '#8B5CF6') for k in s.index], [str(v) for v in s.values], key)
+
+
+KALPLER = (
+    "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E"
+    "%3Ctext x='12' y='34' font-size='18' fill='%23ff8fb1' fill-opacity='.28'%3E%E2%99%A5%3C/text%3E"
+    "%3Ctext x='72' y='94' font-size='14' fill='%23d6336c' fill-opacity='.16'%3E%E2%9C%BF%3C/text%3E"
+    "%3C/svg%3E\")"
+)
+
+CSS = """
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Pacifico&family=Quicksand:wght@500;700&display=swap');
+
+.stApp { background: KALPLER, linear-gradient(160deg, #ffe3ee 0%, #ffd1e3 55%, #f6dcff 100%); }
+[data-testid="stHeader"] { background: transparent; }
+.stApp, .stApp p, .stApp label, .stApp li, .stApp input, .stApp textarea, .stApp button {
+    font-family: 'Quicksand', sans-serif; color: #6B2148;
+}
+.stApp h1, .stApp h2, .stApp h3, .stApp h4 {
+    font-family: 'Pacifico', cursive; font-weight: 400; color: #C2255C;
+}
+.stApp h1 { text-align: center; text-shadow: 3px 3px 0 #fff; }
+.stApp h1::after { content: " 🎀"; }
+[data-testid="stTabs"] [role="tablist"] { gap: 8px; flex-wrap: wrap; }
+[data-testid="stTabs"] [role="tab"] {
+    background: #fff; border: 2px solid #ffb3cc; border-radius: 999px; padding: 4px 16px; height: auto;
+}
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] { background: #ff8fb1; border-color: #ff8fb1; }
+[data-testid="stTabs"] [role="tab"][aria-selected="true"] p { color: #fff; }
+[data-baseweb="tab-highlight"], [data-baseweb="tab-border"] { display: none; }
+.stApp .stButton button {
+    background: #fff; border: 2px solid #ff8fb1; border-radius: 999px; font-weight: 700;
+    box-shadow: 0 4px 0 #ffb3cc;
+}
+.stApp .stButton button:hover { background: #ffe3ee; border-color: #d6336c; }
+[data-testid="stAlertContainer"] { background: rgba(255,255,255,.8); border: 2px dashed #ff8fb1; border-radius: 18px; }
+[data-baseweb="input"], [data-baseweb="textarea"], [data-baseweb="select"] > div {
+    border-radius: 18px; border-color: #ffb3cc; background: #fff;
+}
+[data-baseweb="base-input"], .stApp input, .stApp textarea { background: #fff; }
+audio { border-radius: 999px; border: 2px solid #ffb3cc; }
+</style>
+""".replace('KALPLER', KALPLER)
+
+
+def tema():
+    st.markdown(CSS, unsafe_allow_html=True)
