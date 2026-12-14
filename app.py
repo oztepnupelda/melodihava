@@ -3,6 +3,7 @@ import io
 import json
 import os
 import tempfile
+import time
 
 import numpy as np
 import pandas as pd
@@ -48,6 +49,7 @@ EKLENEN_DOSYA = 'eklenen_sarkilar.csv'
 # Senin eklediğin şarkılar eğitimde bu kadar "kat" ağırlıkla sayılır
 EKLENEN_AGIRLIK = 5
 KALIBRASYON_DOSYA = 'kalibrasyon.json'
+RECCOBEATS_URL = 'https://api.reccobeats.com/v1/analysis/audio-features'
 
 
 # ---------------------------------------------------------------------------
@@ -224,6 +226,9 @@ def tahmin_goster(ozellik_df, hava_model, duygu_model, baslik):
     duygu_probs = dict(zip(duygu_model.classes_, duygu_model.predict_proba(ozellik_df)[0]))
 
     st.subheader(f"🎧 {baslik}")
+    kaynak = ozellik_df.attrs.get('kaynak')
+    if kaynak:
+        st.caption(kaynak)
     c1, c2 = st.columns(2)
     with c1:
         st.markdown(f"""
@@ -363,8 +368,60 @@ def kalibre_et(oz_df):
     return out.round(3)
 
 
+MIME = {'.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.ogg': 'audio/ogg'}
+
+
+def _kisalt_wav(ses_bayt, uzanti):
+    """5 MB'tan büyük dosyaların ilk 30 saniyesini küçük bir WAV'a çevirir."""
+    import librosa
+    import soundfile as sf
+    with tempfile.NamedTemporaryFile(delete=False, suffix=uzanti) as tmp:
+        tmp.write(ses_bayt)
+        yol = tmp.name
+    try:
+        y, sr = librosa.load(yol, sr=44100, mono=True, duration=30)
+    finally:
+        if os.path.exists(yol):
+            os.remove(yol)
+    buf = io.BytesIO()
+    sf.write(buf, y, sr, format='WAV', subtype='PCM_16')
+    return buf.getvalue(), '.wav'
+
+
+@st.cache_data(show_spinner=False, max_entries=100)
+def _recco_cagri(ses_bayt, uzanti):
+    """ReccoBeats ses analizi (Spotify tarzı özellikler). Hata olursa istisna fırlatır, bu yüzden önbelleğe alınmaz."""
+    if len(ses_bayt) > 4_500_000:
+        ses_bayt, uzanti = _kisalt_wav(ses_bayt, uzanti)
+    time.sleep(0.4)  # hız sınırına takılmamak için
+    for deneme in range(2):
+        r = requests.post(
+            RECCOBEATS_URL,
+            files={'audioFile': ('sarki' + uzanti, ses_bayt, MIME.get(uzanti, 'audio/mpeg'))},
+            timeout=90,
+        )
+        if r.status_code == 429 and deneme == 0:
+            bekle = r.headers.get('Retry-After', '3')
+            time.sleep(min(int(bekle) if str(bekle).isdigit() else 3, 10))
+            continue
+        r.raise_for_status()
+        j = r.json()
+        return {f: float(j[f]) for f in FEATURES}
+    raise RuntimeError('ReccoBeats yanıt vermedi')
+
+
 def ses_baytindan_ozellik(ses_bayt, uzanti):
-    return kalibre_et(ham_ozellik_baytindan(ses_bayt, uzanti))
+    """Önce ReccoBeats'ten Spotify tarzı özellikleri alır; olmazsa yerel (yaklaşık) analize düşer."""
+    uzanti = uzanti.lower() if uzanti else '.mp3'
+    try:
+        d = _recco_cagri(ses_bayt, uzanti)
+        oz = pd.DataFrame([{f: round(d[f], 3) for f in FEATURES}])
+        oz.attrs['kaynak'] = 'Özellik kaynağı: ReccoBeats (Spotify tarzı ses analizi)'
+        return oz
+    except Exception:
+        oz = kalibre_et(ham_ozellik_baytindan(ses_bayt, uzanti))
+        oz.attrs['kaynak'] = 'Özellik kaynağı: yerel yaklaşık analiz (ReccoBeats\'e ulaşılamadı)'
+        return oz
 
 
 def kalibrasyon_calistir(df, n):
@@ -673,17 +730,10 @@ with tab2:
     if yuklenen is not None:
         st.audio(yuklenen)
         with st.spinner("Ses özellikleri analiz ediliyor..."):
-            suffix = os.path.splitext(yuklenen.name)[1]
-            with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                tmp.write(yuklenen.read())
-                tmp_yolu = tmp.name
-            try:
-                ses_df = kalibre_et(sesten_ozellik_cikar(tmp_yolu))
-                st.write("**Sesten Çıkarılan Özellikler:**", ses_df)
-                tahmin_goster(ses_df, hava_model, duygu_model, yuklenen.name)
-            finally:
-                if os.path.exists(tmp_yolu):
-                    os.remove(tmp_yolu)
+            suffix = os.path.splitext(yuklenen.name)[1].lower()
+            ses_df = ses_baytindan_ozellik(yuklenen.getvalue(), suffix)
+        st.write("**Sesten Çıkarılan Özellikler:**", ses_df)
+        tahmin_goster(ses_df, hava_model, duygu_model, yuklenen.name)
 
 with tab3:
     eklenen_sayi = int((df['tur'] == 'Eklenen').sum()) if 'tur' in df.columns else 0
